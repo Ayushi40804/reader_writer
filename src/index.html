@@ -18,6 +18,7 @@
             <div class="banner">
                 <h1>CN Project</h1>
                 <span id="status"></span>
+                <span id="nickDisplay" class="nick-display" aria-live="polite"></span>
 
                 <!-- added lock info / stats -->
                 <div class="banner-right">
@@ -26,7 +27,6 @@
                         <span id="lockText">Idle</span>
                     </div>
                     <div class="meta-chips">
-                        <span id="readerCount" class="chip">Readers: 0</span>
                         <span id="writerName" class="chip">Writer: —</span>
                     </div>
                 </div>
@@ -37,10 +37,8 @@
             </div>
             <div class="controls" >
                 <div class="items">
-                    <label for="sendImage" class="imageLable">
-                        <input type="button" value="image"  />
-                        <input id="sendImage" type="file" value="image"/>
-                    </label>
+                    <label for="sendImage" class="imageLable" role="button" tabindex="0">Image</label>
+                    <input id="sendImage" type="file" accept="image/*" style="display:none" />
                     <input id="clearBtn" type="button" value="clear" title="clear screen" />
                 </div>
                 <textarea id="messageInput" placeHolder="enter to send"></textarea>

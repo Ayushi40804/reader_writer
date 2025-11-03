@@ -27,6 +27,25 @@ CNProject.prototype = {
         this.readerCountNode = document.getElementById('readerCount');
         this.writerNameNode = document.getElementById('writerName');
 
+        // new: lock action buttons
+        this.acquireReadBtn = document.getElementById('acquireReadBtn');
+        this.acquireWriteBtn = document.getElementById('acquireWriteBtn');
+        if (this.acquireReadBtn) {
+            this.acquireReadBtn.addEventListener('click', function() {
+                if (that.readGranted) that._releaseRead(); else that._acquireRead();
+            }, false);
+        }
+        if (this.acquireWriteBtn) {
+            this.acquireWriteBtn.addEventListener('click', function() {
+                if (that.writeGranted) that._releaseWrite(); else that._acquireWrite();
+            }, false);
+        }
+
+        // adjust layout now and on resize so #history exactly fills remaining viewport
+        that._adjustLayout();
+        window.addEventListener('resize', function() { that._adjustLayout(); }, false);
+        that._refreshLockButtons();
+
         // Initialize role toggle UI
         var roleToggle = document.getElementById('roleToggle');
         if (roleToggle) {
@@ -63,12 +82,21 @@ CNProject.prototype = {
         });
 
         this.socket.on('loginSuccess', function() {
+            var nick = document.getElementById('nicknameInput').value.trim();
+            var nd = document.getElementById('nickDisplay');
+            if (nd) nd.textContent = nick;
             document.title = 'cnproject | ' + document.getElementById('nicknameInput').value;
             document.getElementById('loginWrapper').style.display = 'none';
             document.getElementById('messageInput').focus();
             // After login, acquire role lock automatically
             if (that.role === 'writer') that._acquireWrite();
             else that._acquireRead();
+        });
+
+        // clear displayed nick on socket disconnect (will reprompt on reconnect)
+        this.socket.on('disconnect', function() {
+            var nd = document.getElementById('nickDisplay');
+            if (nd) nd.textContent = '';
         });
 
         // system used for login/logout and server lock broadcasts
@@ -100,18 +128,21 @@ CNProject.prototype = {
             that._displayNewMsg('system', 'Read lock granted — you can view.', 'red');
             that._updateRoleUI();
             that._setGlobalLock('reader', 'You are reading');
+            that._refreshLockButtons();
         });
         this.socket.on('readPending', function() {
             that.readGranted = false;
             that._displayNewMsg('system', 'Read request pending (waiting for writers).', 'red');
             that._updateRoleUI();
             that._setGlobalLock('idle', 'Read pending');
+            that._refreshLockButtons();
         });
         this.socket.on('writeGranted', function() {
             that.writeGranted = true;
             that._displayNewMsg('system', 'Write lock granted — you can send messages/images.', 'red');
             that._updateRoleUI();
             that._setGlobalLock('writer', 'You hold write lock');
+            that._refreshLockButtons();
             if (that.writerNameNode) that.writerNameNode.textContent = 'Writer: ' + (that.socket && that.socket.id ? (document.getElementById('nicknameInput') ? document.getElementById('nicknameInput').value : 'me') : 'me');
         });
         this.socket.on('writePending', function() {
@@ -119,6 +150,7 @@ CNProject.prototype = {
             that._displayNewMsg('system', 'Write request queued — waiting for readers/writers to finish.', 'red');
             that._updateRoleUI();
             that._setGlobalLock('idle', 'Write pending');
+            that._refreshLockButtons();
         });
         this.socket.on('actionDenied', function(reason) {
             that._displayNewMsg('system', reason || 'Action denied by server', 'red');
@@ -194,32 +226,45 @@ CNProject.prototype = {
             document.getElementById('history').innerHTML = '';
         }, false);
 
-        document.getElementById('sendImage').addEventListener('change', function() {
+        document.getElementById('sendImage').addEventListener('change', function(e) {
+            var input = this;
+            console.log('sendImage.change files:', input.files && input.files.length);
             if (that.role === 'reader') {
                 that._displayNewMsg('system', 'You are in reader mode — switch to Writer to send images.', 'red');
-                this.value = '';
+                input.value = '';
                 return;
             }
             if (!that.writeGranted) {
                 that._displayNewMsg('system', 'You must acquire the write lock before sending images.', 'red');
-                this.value = '';
+                input.value = '';
                 return;
             }
-            if (this.files.length !== 0) {
-                var file = this.files[0],
-                    reader = new FileReader(),
-                    color = '#e6eef3';
-                if (!reader) {
-                    that._displayNewMsg('system', '!your browser doesn\'t support FileReader', 'red');
-                    this.value = '';
-                    return;
-                }
-                reader.onload = function(e) {
-                    that.socket.emit('img', e.target.result, color);
-                    that._displayImage('me', e.target.result, color);
-                };
-                reader.readAsDataURL(file);
+            if (!input.files || input.files.length === 0) {
+                that._displayNewMsg('system', 'No file selected', 'red');
+                return;
             }
+            var file = input.files[0];
+            if (!file.type || !file.type.startsWith('image/')) {
+                that._displayNewMsg('system', 'Only image files are supported', 'red');
+                input.value = '';
+                return;
+            }
+            var reader = new FileReader();
+            reader.onload = function(ev) {
+                try {
+                    that.socket.emit('img', ev.target.result, '#e6eef3');
+                    that._displayImage('me', ev.target.result, '#e6eef3');
+                } catch (err) {
+                    that._displayNewMsg('system', 'Image upload failed: ' + (err.message || err), 'red');
+                } finally {
+                    input.value = '';
+                }
+            };
+            reader.onerror = function() {
+                that._displayNewMsg('system', 'Failed to read file', 'red');
+                input.value = '';
+            };
+            reader.readAsDataURL(file);
         }, false);
 
         // release locks on page unload
@@ -227,6 +272,30 @@ CNProject.prototype = {
             if (that.writeGranted) that.socket.emit('releaseWrite');
             if (that.readGranted) that.socket.emit('releaseRead');
         });
+    },
+
+    /**
+     * Update lock action buttons' text / classes based on local state
+     */
+    _refreshLockButtons: function() {
+        if (this.acquireReadBtn) {
+            if (this.readGranted) {
+                this.acquireReadBtn.textContent = 'Release Read';
+                this.acquireReadBtn.classList.add('active');
+            } else {
+                this.acquireReadBtn.textContent = 'Acquire Read';
+                this.acquireReadBtn.classList.remove('active');
+            }
+        }
+        if (this.acquireWriteBtn) {
+            if (this.writeGranted) {
+                this.acquireWriteBtn.textContent = 'Release Write';
+                this.acquireWriteBtn.classList.add('warn');
+            } else {
+                this.acquireWriteBtn.textContent = 'Acquire Write';
+                this.acquireWriteBtn.classList.remove('warn');
+            }
+        }
     },
 
     _acquireRead: function() {
@@ -239,6 +308,7 @@ CNProject.prototype = {
         this.readGranted = false;
         if (cb) cb();
         this._setGlobalLock('idle', 'Read released');
+        this._refreshLockButtons();
     },
     _acquireWrite: function() {
         if (!this.socket) return;
@@ -250,6 +320,7 @@ CNProject.prototype = {
         this.writeGranted = false;
         if (cb) cb();
         this._setGlobalLock('idle', 'Write released');
+        this._refreshLockButtons();
     },
 
     _setGlobalLock: function(state, text) {
@@ -300,5 +371,38 @@ CNProject.prototype = {
             '<a href="' + imgData + '" target="_blank"><img src="' + imgData + '"/></a>';
         container.appendChild(msgToDisplay);
         container.scrollTop = container.scrollHeight;
-    }
+    },
+
+    /**
+     * Compute available height for #history (viewport minus banner and controls)
+     * and set it so the chat always fills the screen and scrolls correctly.
+     */
+    _adjustLayout: function() {
+        try {
+            var vh = window.innerHeight;
+            var banner = document.querySelector('.banner');
+            var controls = document.querySelector('.controls');
+            var bannerH = banner ? banner.getBoundingClientRect().height : 0;
+            var controlsH = controls ? controls.getBoundingClientRect().height : 0;
+            var historyEl = document.getElementById('history');
+            if (historyEl) {
+                // remember whether user is near bottom so we can auto-scroll for new messages
+                var distanceFromBottom = historyEl.scrollHeight - historyEl.scrollTop - historyEl.clientHeight;
+                var atBottom = distanceFromBottom < 64; // threshold in px
+
+                // compute available space inside the wrapper
+                var wrapper = document.querySelector('.wrapper');
+                var available = Math.max(0, (wrapper ? wrapper.getBoundingClientRect().height : vh) - bannerH - controlsH);
+                historyEl.style.height = available + 'px';
+
+                // allow scrolling (enables viewing previous messages)
+                historyEl.style.overflowY = 'auto';
+
+                // if user was at (or near) bottom, keep it at the bottom after resize
+                if (atBottom) historyEl.scrollTop = historyEl.scrollHeight;
+            }
+        } catch (e) {
+            // CSS flex layout will act as fallback
+        }
+    },
 };

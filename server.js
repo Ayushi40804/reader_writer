@@ -4,148 +4,184 @@ var express = require('express'),
     io = require('socket.io').listen(server),
     users = [];
 
-// Reader-Writer lock state
-// readers: Set of socket ids currently reading
-// writer: socket id of current writer (null if none)
-// waitingWriters: FIFO queue of socket objects waiting for write lock
-// waitingReaders: FIFO queue of socket objects waiting for read lock (kept for fairness)
-var readers = new Set();
+// Reader-Writer state using semaphores (mutex + wrt) and readcount
+var readcount = 0;
 var writer = null;
-var waitingWriters = [];
-var waitingReaders = [];
+var readers = new Set(); // track sockets (by id) that currently hold a read lock
 
-//specify the html we will use
+// simple semaphore implementation
+function Semaphore() {
+    this.locked = false;
+    this.queue = [];
+}
+Semaphore.prototype.wait = function(acquirer, cb) {
+    if (!this.locked) {
+        this.locked = true;
+        try { cb(); } catch (e) { /* swallow */ }
+    } else {
+        // store the socket so we can remove it if disconnect
+        this.queue.push({ socket: acquirer, cb: cb });
+    }
+};
+Semaphore.prototype.signal = function() {
+    if (this.queue.length > 0) {
+        var item = this.queue.shift();
+        try { item.cb(); } catch (e) { /* swallow */ }
+        // locked remains true because the lock is effectively transferred to the callback actor
+    } else {
+        this.locked = false;
+    }
+};
+Semaphore.prototype.removeWaitingSocket = function(sock) {
+    this.queue = this.queue.filter(function(it){ return it.socket !== sock; });
+};
+
+var mutex = new Semaphore();
+var wrt = new Semaphore();
+
+// static files
 app.use('/', express.static(__dirname + '/src'));
-//bind the server to the 80 port
-//server.listen(3000);//for local test
-server.listen(process.env.PORT || 3000);//publish to heroku
-//server.listen(process.env.OPENSHIFT_NODEJS_PORT || 3000);//publish to openshift
-//console.log('server started on port'+process.env.PORT || 3000);
-//handle the socket
-io.sockets.on('connection', function(socket) {
-    // Helper functions for lock management
-    function grantNextWriter() {
-        if (writer !== null) return;
-        if (waitingWriters.length > 0) {
-            var w = waitingWriters.shift();
-            writer = w.id;
-            w.emit('writeGranted');
-            io.sockets.emit('system', w.nickname || 'A user', readers.size, 'writeGranted');
-        }
-    }
-    function grantWaitingReaders() {
-        // grant all waiting readers (no writer pending)
-        while (waitingReaders.length > 0 && writer === null && waitingWriters.length === 0) {
-            var r = waitingReaders.shift();
-            readers.add(r.id);
-            r.emit('readGranted');
-            io.sockets.emit('system', r.nickname || 'A user', readers.size, 'readGranted');
-        }
-    }
+server.listen(process.env.PORT || 3000);
 
-    //new user login
+io.sockets.on('connection', function(socket) {
+
+    // new user login
     socket.on('login', function(nickname) {
         if (users.indexOf(nickname) > -1) {
             socket.emit('nickExisted');
         } else {
-            //socket.userIndex = users.length;
             socket.nickname = nickname;
             users.push(nickname);
             socket.emit('loginSuccess');
             io.sockets.emit('system', nickname, users.length, 'login');
-        };
+        }
     });
 
-    // Reader/Writer lock events
+    // Reader: entry -> wait(mutex); readcount++; if readcount==1 wait(wrt); signal(mutex);
     socket.on('acquireRead', function() {
-        // If there's an active writer OR writers are waiting, block new readers (writer-preference)
-        if (writer !== null || waitingWriters.length > 0) {
-            // enqueue and notify pending state
-            if (waitingReaders.indexOf(socket) === -1) waitingReaders.push(socket);
-            socket.emit('readPending');
-        } else {
-            readers.add(socket.id);
-            socket.emit('readGranted');
-            io.sockets.emit('system', socket.nickname || 'A user', readers.size, 'readGranted');
-        }
-    });
-
-    socket.on('releaseRead', function() {
+        // if this socket already holds a read lock, reply idempotently
         if (readers.has(socket.id)) {
-            readers.delete(socket.id);
+            socket.emit('readGranted');
+            return;
         }
-        // remove from waitingReaders if present
-        var idx = waitingReaders.indexOf(socket);
-        if (idx !== -1) waitingReaders.splice(idx, 1);
-        // if no readers left, try grant a waiting writer
-        if (readers.size === 0) {
-            grantNextWriter();
-        }
+
+        mutex.wait(socket, function() {
+            readcount++;
+
+            if (readcount === 1) {
+                // first reader acquires wrt to block writers
+                wrt.wait(socket, function() {
+                    readers.add(socket.id);
+                    mutex.signal();
+                    socket.emit('readGranted');
+                    io.sockets.emit('system', socket.nickname || 'A user', readcount, 'readGranted');
+                });
+            } else {
+                // subsequent readers proceed immediately
+                readers.add(socket.id);
+                mutex.signal();
+                socket.emit('readGranted');
+                io.sockets.emit('system', socket.nickname || 'A user', readcount, 'readGranted');
+            }
+        });
     });
 
+    // Reader exit -> wait(mutex); readcount--; if readcount==0 signal(wrt); signal(mutex);
+    socket.on('releaseRead', function() {
+        // If client didn't have a read lock, ignore
+        if (!readers.has(socket.id)) {
+            // idempotent: nothing to release
+            return;
+        }
+
+        mutex.wait(socket, function() {
+            // remove this reader record
+            if (readers.has(socket.id)) readers.delete(socket.id);
+
+            if (readcount > 0) readcount--;
+            if (readcount === 0) {
+                // last reader releases writers
+                wrt.signal();
+                io.sockets.emit('system', socket.nickname || 'A user', readcount, 'readReleased');
+            }
+            mutex.signal();
+        });
+    });
+
+    // Writer: entry -> wait(wrt); exclusive access
     socket.on('acquireWrite', function() {
-        // If no readers and no active writer, grant immediately
-        if (writer === null && readers.size === 0) {
+        // Prevent double-acquire by same socket
+        if (writer === socket.id) {
+            socket.emit('writeGranted');
+            return;
+        }
+        wrt.wait(socket, function() {
             writer = socket.id;
             socket.emit('writeGranted');
-            io.sockets.emit('system', socket.nickname || 'A user', readers.size, 'writeGranted');
-        } else {
-            // enqueue writer
-            if (waitingWriters.indexOf(socket) === -1) waitingWriters.push(socket);
-            socket.emit('writePending');
-        }
+            io.sockets.emit('system', socket.nickname || 'A user', readcount, 'writeGranted');
+        });
     });
 
+    // Writer exit -> signal(wrt)
     socket.on('releaseWrite', function() {
         if (writer === socket.id) {
             writer = null;
-            // after writer releases, priority to next writer, otherwise grant waiting readers
-            if (waitingWriters.length > 0) {
-                grantNextWriter();
-            } else {
-                grantWaitingReaders();
-            }
+            wrt.signal();
+            io.sockets.emit('system', socket.nickname || 'A user', readcount, 'writeReleased');
         } else {
-            // ensure socket removed from waiting queue if it abandons request
-            var idx = waitingWriters.indexOf(socket);
-            if (idx !== -1) waitingWriters.splice(idx, 1);
+            // remove this socket from waiting queue if it cancelled while waiting
+            wrt.removeWaitingSocket(socket);
         }
     });
 
-    //user leaves
+    // user leaves
     socket.on('disconnect', function() {
+        // remove nickname robustly
         if (socket.nickname != null) {
-            //users.splice(socket.userIndex, 1);
-            users.splice(users.indexOf(socket.nickname), 1);
+            var idx = users.indexOf(socket.nickname);
+            if (idx !== -1) users.splice(idx, 1);
             socket.broadcast.emit('system', socket.nickname, users.length, 'logout');
         }
-        // Clean up locks on disconnect
-        if (readers.has(socket.id)) {
-            readers.delete(socket.id);
-        }
-        var wi = waitingWriters.indexOf(socket);
-        if (wi !== -1) waitingWriters.splice(wi, 1);
-        var ri = waitingReaders.indexOf(socket);
-        if (ri !== -1) waitingReaders.splice(ri, 1);
-        if (writer === socket.id) {
-            writer = null;
-            // try to grant next
-            if (waitingWriters.length > 0) grantNextWriter(); else grantWaitingReaders();
-        }
+
+        try {
+            // If this socket was the active writer, release the write lock
+            if (writer === socket.id) {
+                writer = null;
+                wrt.signal();
+            }
+
+            // Remove from waiting queues
+            mutex.removeWaitingSocket(socket);
+            wrt.removeWaitingSocket(socket);
+
+            // If this socket was a reader, remove and adjust readcount & possible wrt signal
+            if (readers.has(socket.id)) {
+                // We must decrement readcount safely under mutex
+                mutex.wait(socket, function() {
+                    readers.delete(socket.id);
+                    if (readcount > 0) readcount--;
+                    if (readcount === 0) {
+                        wrt.signal();
+                        io.sockets.emit('system', socket.nickname || 'A user', readcount, 'readReleased');
+                    }
+                    mutex.signal();
+                });
+            }
+        } catch (e) { /* ignore cleanup errors */ }
     });
 
-    //new message get
+    // new message get
     socket.on('postMsg', function(msg, color) {
         // only current writer can post
         if (writer !== socket.id) {
             socket.emit('actionDenied', 'You do not hold the write lock. Acquire it before sending.');
             return;
         }
-        // broadcast message as before
         socket.broadcast.emit('newMsg', socket.nickname, msg, color);
-        socket.emit('newMsg', 'me', msg, color); // echo back to sender if desired
+        socket.emit('newMsg', 'me', msg, color);
     });
-    //new image get
+
+    // new image get
     socket.on('img', function(imgData, color) {
         if (writer !== socket.id) {
             socket.emit('actionDenied', 'You do not hold the write lock. Acquire it before sending.');
